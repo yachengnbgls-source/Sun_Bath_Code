@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Gesture · 冥想合成器</title>
+<style>
+  body { margin:0; font-family:-apple-system,"PingFang SC",sans-serif; background:#0e0f12; color:#e6e6e6; }
+  header { padding:12px 16px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:#17181c; }
+  label { font-size:13px; color:#9aa; }
+  select, button, input { font-size:13px; background:#24262b; color:#eee; border:1px solid #3a3d44; border-radius:6px; padding:5px 8px; }
+  button.primary { background:#4f7c6f; border-color:#4f7c6f; }
+  main { display:flex; gap:16px; padding:16px; flex-wrap:wrap; }
+  video { display:none; }
+  canvas { border-radius:10px; background:#000; max-width:100%; }
+  #panel { min-width:300px; flex:1; }
+  .big { font-size:34px; font-weight:600; }
+  .mode { display:inline-block; padding:6px 14px; border-radius:999px; font-weight:600; font-size:18px; transition:background .8s; }
+  .row { margin:12px 0; }
+  .grid { display:grid; grid-template-columns:auto 1fr; gap:6px 14px; font-size:15px; }
+  .grid span:nth-child(odd) { color:#889; }
+  .bar { height:8px; background:#2a2c31; border-radius:4px; overflow:hidden; }
+  .bar > div { height:100%; background:#7fb3a3; width:0; transition:width .2s; }
+  #status { font-size:12px; color:#889; }
+  .hint { font-size:12px; color:#889; line-height:1.7; }
+</style>
+</head>
+<body>
+<header>
+  <label>摄像头 <select id="camSel"></select></label>
+  <label>音频输出 <select id="outSel"><option value="">系统默认</option></select></label>
+  <label>MIDI 输出 <select id="midiSel"><option value="">（不使用）</option></select></label>
+  <label>识别模型 <select id="modelSel">
+    <option value="lite">轻量（快）</option>
+    <option value="full" selected>标准（推荐）</option>
+    <option value="heavy">精细（慢，需要好显卡）</option>
+  </select></label>
+  <button id="startBtn" class="primary">▶ 开始</button>
+  <span id="status">点击“开始”，允许摄像头权限</span>
+</header>
+<main>
+  <div>
+    <video id="video" playsinline muted></video>
+    <canvas id="canvas" width="960" height="540"></canvas>
+  </div>
+  <div id="panel">
+    <div class="row"><span class="mode" id="modeTxt" style="background:#2a2c31">无人</span></div>
+    <div class="row big" id="chordTxt">-</div>
+    <div class="row grid">
+      <span>人脸</span><span id="faceTxt">-</span>
+      <span>身体朝向</span><span id="rotTxt">-</span>
+      <span>左手</span><span id="lhTxt">-</span>
+      <span>右手</span><span id="rhTxt">-</span>
+    </div>
+    <details class="row" open>
+      <summary style="cursor:pointer;color:#9aa">调试数值（原始测量）</summary>
+      <div class="grid" style="font-size:13px;font-family:ui-monospace,monospace;margin-top:8px">
+        <span>帧率</span><span id="dbgFps">-</span>
+        <span>人脸帧占比</span><span id="dbgFace">-</span>
+        <span>正对度（1=正对）</span><span id="dbgFront">-</span>
+        <span>转向方向值（+左 −右）</span><span id="dbgDir">-</span>
+        <span>肩膀左右顺序（−=背对）</span><span id="dbgOrder">-</span>
+        <span>左手高度值</span><span id="dbgLh">-</span>
+        <span>右手高度值</span><span id="dbgRh">-</span>
+        <span>胯部可见</span><span id="dbgHip">-</span>
+      </div>
+      <div class="hint" style="margin-top:6px">高度值 &gt; 0.15 = 举过肩，&lt; −0.95 = 垂下。画面上两条虚线就是这两个分界。<br>
+      识别最稳的条件：摄像头拍到<b>头到胯部</b>（最好到膝盖），光线均匀，背景不要太乱。</div>
+    </details>
+    <div class="row">双手张开（音色明暗） <div class="bar"><div id="spreadBar"></div></div></div>
+    <div class="row">手的动作量（风铃 / 拨音密度） <div class="bar"><div id="motionBar" style="background:#b9a47a"></div></div></div>
+    <div class="row"><label>主音量 <input id="master" type="range" min="0" max="1" step="0.01" value="0.7"></label></div>
+    <div class="row"><label>混响 <input id="reverb" type="range" min="0" max="1" step="0.01" value="0.6"></label></div>
+    <div class="row"><label>有脸/无脸切换延迟 <input id="hold" type="range" min="0.2" max="3" step="0.1" value="1"> <span id="holdTxt">1</span> 秒</label></div>
+    <div class="row"><label>换和弦需保持姿势 <input id="gHold" type="range" min="0.2" max="2" step="0.05" value="0.6"> <span id="gHoldTxt">0.6</span> 秒</label></div>
+    <div class="row"><label><input id="poseFace" type="checkbox" checked> 人站得远、人脸框识别不到时，用骨架判断是否看得到脸</label></div>
+    <div class="hint">
+      <b>换和弦（姿势）</b><br>
+      · 身体朝向（正面 / 向左转 / 向右转 / 背对）→ 换一组调性色彩<br>
+      · 右手高度（垂下 / 胸前 / 举过肩）→ 这组里的第 1 / 2 / 3 个和弦<br>
+      · 左手高度（垂下 / 胸前 / 举过肩）→ 低沉加低音 / 原位 / 高八度明亮<br>
+      · 双手张开程度 → 音色由暗到亮；手动得越多 → 风铃（或拨音）越多<br>
+      <b>模式（人脸）</b><br>
+      👤 看得到脸：轻度不协和的音簇 + 稀疏不规则的拨音，围绕当前姿势的和弦根音<br>
+      🧘 看不到脸、只看得到身体：持续的协和和弦，姿势一变就缓缓过渡到新和弦<br>
+      MIDI：平静模式走通道 1，混乱模式走通道 2。
+    </div>
+  </div>
+</main>
+
+<script type="module">
+import { PoseLandmarker, FaceDetector, FilesetResolver, DrawingUtils }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
+const status = t => $("status").textContent = t;
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+const NAMES = ["C","D♭","D","E♭","E","F","F♯","G","A♭","A","B♭","B"];
+const nn = m => NAMES[((Math.round(m) % 12) + 12) % 12];
+
+// ---------- 设备列表 ----------
+async function listDevices() {
+  const devs = await navigator.mediaDevices.enumerateDevices();
+  const fill = (sel, kind, keepFirst) => {
+    const cur = sel.value;
+    sel.innerHTML = keepFirst ? sel.options[0].outerHTML : "";
+    devs.filter(d => d.kind === kind).forEach((d, i) => {
+      const o = document.createElement("option");
+      o.value = d.deviceId; o.textContent = d.label || `${kind} ${i+1}`;
+      sel.appendChild(o);
+    });
+    if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+  };
+  fill($("camSel"), "videoinput", false);
+  fill($("outSel"), "audiooutput", true);
+}
+navigator.mediaDevices.addEventListener("devicechange", listDevices);
+
+// ---------- MIDI ----------
+let midiAccess = null, midiOut = null;
+if (navigator.requestMIDIAccess) {
+  navigator.requestMIDIAccess().then(m => {
+    midiAccess = m;
+    const refresh = () => {
+      const sel = $("midiSel"); const cur = sel.value;
+      sel.innerHTML = '<option value="">（不使用）</option>';
+      m.outputs.forEach(o => { const op = document.createElement("option"); op.value = o.id; op.textContent = o.name; sel.appendChild(op); });
+      sel.value = cur;
+    };
+    refresh(); m.onstatechange = refresh;
+  }).catch(() => {});
+}
+$("midiSel").onchange = e => { midiOut = e.target.value ? midiAccess.outputs.get(e.target.value) : null; };
+const acToPerf = t => performance.now() + Math.max(0, t - ac.currentTime) * 1000;
+function midiOn(ch, n, vel, t)  { midiOut?.send([0x90 | ch, clamp(Math.round(n), 0, 127), vel], acToPerf(t)); }
+function midiOff(ch, n, t)      { midiOut?.send([0x80 | ch, clamp(Math.round(n), 0, 127), 0], acToPerf(t)); }
+
+// ---------- 音频引擎 ----------
+let ac, master, dry, wet, calmBus, chaosBus, calmTone, chaosTone;
+function makeImpulse(sec = 6, decay = 2.5) {
+  const len = ac.sampleRate * sec, buf = ac.createBuffer(2, len, ac.sampleRate);
+  for (let c = 0; c < 2; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+  }
+  return buf;
+}
+function buildAudio() {
+  ac = new AudioContext();
+  master = ac.createGain(); master.gain.value = +$("master").value;
+  const comp = ac.createDynamicsCompressor(); comp.threshold.value = -18; comp.ratio.value = 3;
+  const tone = ac.createBiquadFilter(); tone.type = "lowpass"; tone.frequency.value = 4500; tone.Q.value = 0.3;
+  master.connect(tone).connect(comp).connect(ac.destination);
+
+  const verb = ac.createConvolver(); verb.buffer = makeImpulse();
+  dry = ac.createGain(); wet = ac.createGain(); setReverb(+$("reverb").value);
+  dry.connect(master); verb.connect(wet).connect(master);
+
+  calmBus = ac.createGain(); chaosBus = ac.createGain();
+  calmBus.gain.value = 0; chaosBus.gain.value = 0;
+  calmTone = ac.createBiquadFilter(); calmTone.type = "lowpass"; calmTone.frequency.value = 1200; calmTone.Q.value = 0.5;
+  chaosTone = ac.createBiquadFilter(); chaosTone.type = "lowpass"; chaosTone.frequency.value = 1400; chaosTone.Q.value = 0.5;
+  calmBus.connect(calmTone); chaosBus.connect(chaosTone);
+  for (const b of [calmTone, chaosTone]) { b.connect(dry); b.connect(verb); }
+}
+function setReverb(v) { if (!ac) return; dry.gain.value = 1 - v * 0.6; wet.gain.value = v * 1.1; }
+$("master").oninput = e => master && master.gain.setTargetAtTime(+e.target.value, ac.currentTime, 0.1);
+$("reverb").oninput = e => setReverb(+e.target.value);
+$("hold").oninput = e => $("holdTxt").textContent = e.target.value;
+$("gHold").oninput = e => $("gHoldTxt").textContent = e.target.value;
+$("outSel").onchange = async e => {
+  if (ac && ac.setSinkId) {
+    try { await ac.setSinkId(e.target.value); status("音频输出已切换"); }
+    catch (err) { status("切换输出失败：" + err.message); }
+  } else if (ac) status("此浏览器不支持网页内切换输出，请在 系统设置 → 声音 里选择蓝牙音箱");
+};
+
+// 柔和声部：两个轻微失谐的振荡器 → 包络 → 声像。返回可随时释放的句柄。
+function makeVoice(bus, midi, start, o = {}) {
+  const { type = "sine", type2 = "triangle", attack = 1.5, gain = 0.06,
+          detune = 4, pan = rand(-0.6, 0.6), cents = 0 } = o;
+  const a = ac.createOscillator(), b = ac.createOscillator();
+  a.type = type; b.type = type2;
+  a.frequency.value = b.frequency.value = mtof(midi);
+  a.detune.value = cents - detune; b.detune.value = cents + detune;
+  const g = ac.createGain(); g.gain.value = 0;
+  const p = ac.createStereoPanner(); p.pan.value = pan;
+  a.connect(g); b.connect(g); g.connect(p).connect(bus);
+  g.gain.setValueAtTime(0, start);
+  g.gain.linearRampToValueAtTime(gain, start + attack);
+  a.start(start); b.start(start);
+  return {
+    g, a, b, midi,
+    release(t, rel) {
+      if (g.gain.cancelAndHoldAtTime) g.gain.cancelAndHoldAtTime(t); else g.gain.cancelScheduledValues(t);
+      g.gain.setTargetAtTime(0, t, rel / 4);
+      a.stop(t + rel + 0.2); b.stop(t + rel + 0.2);
+    }
+  };
+}
+// 一次性音符
+function voice(bus, midi, start, dur, o = {}) {
+  const release = o.release ?? 2, attack = o.attack ?? 1.5;
+  const v = makeVoice(bus, midi, start, o);
+  const end = start + Math.max(dur, attack);
+  v.g.gain.setValueAtTime(o.gain ?? 0.06, end);
+  v.g.gain.setTargetAtTime(0, end, release / 4);
+  v.a.stop(end + release + 0.2); v.b.stop(end + release + 0.2);
+}
+
+// ---------- 和弦表：朝向 → 一组调性；右手 → 和弦；左手 → 声位 ----------
+const TYPES = {
+  maj9:   { iv: [0, 7, 11, 14, 16], label: "maj9" },
+  m11:    { iv: [0, 7, 10, 15, 17], label: "m11" },
+  lyd:    { iv: [0, 7, 11, 16, 18], label: "maj7♯11" },
+  add9:   { iv: [0, 7, 14, 16, 19], label: "add9" },
+  m9:     { iv: [0, 7, 10, 14, 15], label: "m9" },
+  sus2:   { iv: [0, 7, 14, 19, 21], label: "sus2(6)" },
+};
+const FAMILIES = [  // 0 正面 1 左转 2 右转 3 背对
+  [{ r: 50, t: "maj9" }, { r: 47, t: "m11" }, { r: 43, t: "lyd"  }],   // D 大调色彩
+  [{ r: 53, t: "maj9" }, { r: 50, t: "m9"  }, { r: 46, t: "lyd"  }],   // F
+  [{ r: 52, t: "m9"   }, { r: 48, t: "lyd" }, { r: 43, t: "add9" }],   // E 小调
+  [{ r: 51, t: "sus2" }, { r: 48, t: "m11" }, { r: 44, t: "maj9" }],   // E♭，更空灵
+];
+const ROT_NAMES = ["正面", "向左转", "向右转", "背对"];
+const LEVEL_NAMES = ["垂下", "胸前", "举过肩"];
+function chordFor(g) {
+  const c = FAMILIES[g.rot][g.rh], iv = TYPES[c.t].iv;
+  let notes = iv.map(i => c.r + i);
+  if (g.lh === 0) notes = [c.r - 12, ...notes.slice(0, 4)];          // 低沉：加低音根音
+  if (g.lh === 2) notes = [c.r, ...notes.slice(1).map(n => n + 12)]; // 明亮：上方声部升八度
+  return { root: c.r, notes, name: nn(c.r) + TYPES[c.t].label + ["（低）", "", "（高）"][g.lh] };
+}
+
+// ---------- 平静模式：持续和弦，姿势变化时缓慢过渡 ----------
+let held = [], bellNext = 0, motion = 0, spread = 0.5;
+function playCalmChord(ch) {
+  const t = ac.currentTime;
+  releaseCalm(t, 4.5);
+  held = ch.notes.map((n, i) => {
+    const v = makeVoice(calmBus, n, t + i * 0.18, {
+      attack: 2.8, gain: i === 0 ? 0.06 : 0.045, detune: 5,
+      type: "sine", type2: i < 2 ? "sine" : "triangle"
+    });
+    midiOn(0, n, 60, t + i * 0.18);
+    return v;
+  });
+}
+function releaseCalm(t, rel) {
+  held.forEach(v => { v.release(t, rel); midiOff(0, v.midi, t + rel * 0.5); });
+  held = [];
+}
+function scheduleCalm(now, ahead) {
+  if (!curChord) return;
+  if (bellNext < now) bellNext = now + rand(1, 3);
+  while (bellNext < now + ahead) {
+    const n = pick(curChord.notes.slice(1)) + 24;
+    voice(calmBus, n, bellNext, 0.1, { attack: 0.05, release: 4, gain: 0.025, detune: 2, type: "sine", type2: "sine" });
+    midiOn(0, n, 45, bellNext); midiOff(0, n, bellNext + 1.5);
+    bellNext += rand(3, 7) / (1 + motion * 2.5);   // 手动得越多，风铃越频繁
+  }
+}
+
+// ---------- 混乱模式（已调柔）：轻度不协和音簇 + 稀疏拨音 ----------
+let chaosNext = 0, clusterNext = 0, chaosRoot = 62, clusterR = 62;
+function scheduleChaos(now, ahead) {
+  if (clusterNext < now) clusterNext = now;
+  while (clusterNext < now + ahead) {
+    clusterR = chaosRoot + pick([0, 0, 0, 1, -1, 6, -5]);
+    const r = clusterR, notes = [r - 12, r, r + 1, r + 7, r + 11, r + 14];
+    const dur = rand(2.5, 5);
+    notes.forEach((n, i) => {
+      const st = clusterNext + rand(0, 0.6);
+      voice(chaosBus, n, st, dur, {
+        attack: 1.4, release: 3, gain: i === 0 ? 0.035 : 0.026,
+        detune: rand(3, 9), cents: rand(-15, 15), type: "sine", type2: "triangle"
+      });
+      midiOn(1, n, 45, st); midiOff(1, n, st + dur);
+    });
+    clusterNext += dur * rand(0.75, 1);
+  }
+  if (chaosNext < now) chaosNext = now;
+  while (chaosNext < now + ahead) {
+    if (Math.random() < 0.3 + motion * 0.35) {
+      const n = clusterR + pick([0, 1, 7, 11, 12, 13, 14, 18, 19, 23]);
+      voice(chaosBus, n, chaosNext, 0.05, {
+        attack: 0.03, release: rand(0.7, 1.6), gain: rand(0.018, 0.035),
+        detune: 2, cents: rand(-12, 12), type: "triangle", type2: "sine"
+      });
+      midiOn(1, n, 35 + Math.round(rand(0, 30)), chaosNext); midiOff(1, n, chaosNext + 0.3);
+    }
+    chaosNext += pick([0.18, 0.24, 0.3, 0.42, 0.55, 0.7, 0.9]) * (1.3 - motion * 0.5);
+  }
+}
+
+// ---------- 模式 ----------
+let mode = "none", curChord = null;
+function setMode(m) {
+  if (m === mode) return;
+  mode = m;
+  const t = ac.currentTime;
+  calmBus.gain.cancelScheduledValues(t); chaosBus.gain.cancelScheduledValues(t);
+  calmBus.gain.setTargetAtTime(m === "calm" ? 1 : 0, t, m === "calm" ? 1.0 : 1.2);
+  chaosBus.gain.setTargetAtTime(m === "chaos" ? 1 : 0, t, m === "chaos" ? 1.0 : 1.2);
+  if (m === "calm") { if (curChord) playCalmChord(curChord); bellNext = t + 2; }
+  else releaseCalm(t + 3, 4);
+  if (m === "chaos") { chaosNext = t; clusterNext = t; }
+  const M = { none: ["无人", "#2a2c31"], calm: ["🧘 看不到脸 · 平静和谐", "#3f6b5e"], chaos: ["👤 看得到脸 · 轻度混乱", "#7a5a4e"] }[m];
+  $("modeTxt").textContent = M[0]; $("modeTxt").style.background = M[1];
+}
+function applyGesture(rot, lh, rh) {
+  curChord = chordFor({ rot, lh, rh });
+  $("chordTxt").textContent = curChord.name;
+  chaosRoot = curChord.root + 12;
+  if (mode === "calm") playCalmChord(curChord);
+  if (mode === "chaos") clusterNext = ac.currentTime;
+}
+setInterval(() => {
+  if (!ac || !running) return;
+  const now = ac.currentTime;
+  if (mode === "calm") scheduleCalm(now, 0.5);
+  if (mode === "chaos") scheduleChaos(now, 0.5);
+  calmTone.frequency.setTargetAtTime(600 + 1800 * spread, now, 0.3);
+  chaosTone.frequency.setTargetAtTime(800 + 1400 * spread, now, 0.3);
+}, 100);
+
+// ---------- 稳定化工具 ----------
+// 1) 投票器：在一个时间窗口里，某个结果占比够高才算数，否则保持上一个结果
+class Voter {
+  constructor() { this.h = []; this.val = null; this.ratio = 0; }
+  push(v, t, win, need) {
+    this.h.push([t, v]);
+    while (this.h.length && t - this.h[0][0] > win) this.h.shift();
+    const c = new Map();
+    for (const [, x] of this.h) c.set(x, (c.get(x) || 0) + 1);
+    let best = null, n = 0;
+    for (const [k, m] of c) if (m > n) { n = m; best = k; }
+    this.ratio = n / this.h.length;
+    if (this.h.length >= 4 && this.ratio >= need) this.val = best;
+    return this.val;
+  }
+  reset() { this.h = []; this.val = null; }
+}
+// 2) 滞回：跨过分界线还要再多走一段（margin）才切换，避免在分界线附近来回跳
+function hyst(value, state, cuts, margin) {
+  if (state == null) { state = 0; while (state < cuts.length && value > cuts[state]) state++; return state; }
+  while (state < cuts.length && value > cuts[state] + margin) state++;
+  while (state > 0 && value < cuts[state - 1] - margin) state--;
+  return state;
+}
+// 3) 关键点平滑（指数平滑；可见度低的帧不更新）
+let sm = null, lastSeen = 0;
+function smoothLandmarks(lm) {
+  if (!sm || performance.now() - lastSeen > 600) sm = lm.map(p => ({ ...p, visibility: p.visibility ?? 0 }));
+  lastSeen = performance.now();
+  lm.forEach((p, i) => {
+    const s = sm[i], v = p.visibility ?? 0;
+    s.visibility += 0.3 * (v - s.visibility);
+    if (v > 0.3) { const a = 0.35; s.x += a * (p.x - s.x); s.y += a * (p.y - s.y); s.z += a * (p.z - s.z); }
+  });
+  return sm;
+}
+
+// ---------- 姿势解析 ----------
+let prevWrists = null, prevT = 0, refFront = 0.75;
+let stBack = null, stTurn = null, stLh = null, stRh = null;
+const vRot = new Voter(), vLh = new Voter(), vRh = new Voter(), vFace = new Voter(), vPresent = new Voter();
+const LEVEL_CUTS = [-0.95, 0.15];
+let dbg = {};
+
+function readGesture(lm, w, h, faceStable) {
+  const P = i => ({ x: lm[i].x * w, y: lm[i].y * h, z: lm[i].z * w, v: lm[i].visibility });
+  const N = P(0), Ls = P(11), Rs = P(12), Lh = P(23), Rh = P(24), Lw = P(15), Rw = P(16);
+  const S = { x: (Ls.x + Rs.x) / 2, y: (Ls.y + Rs.y) / 2 };
+  const shoulderW = Math.hypot(Ls.x - Rs.x, Ls.y - Rs.y);
+  const hipsOK = Lh.v > 0.5 && Rh.v > 0.5;
+  // 用躯干长度做尺度：它不会因为转身而变短，比肩宽稳定
+  const scale = hipsOK ? Math.hypot(S.x - (Lh.x + Rh.x) / 2, S.y - (Lh.y + Rh.y) / 2) / 1.3 : Math.max(shoulderW, 1);
+
+  // --- 朝向 ---
+  const order = (Ls.x - Rs.x) / scale;            // 正对镜头时为正，背对时肩膀左右顺序颠倒为负
+  stBack = hyst(-order, stBack, [0.1], 0.08);
+  const back = stBack === 1 && !faceStable;
+  let front = 1;
+  if (hipsOK) {
+    front = shoulderW / scale;
+    if (!back) refFront = Math.max(refFront * 0.9995, Math.min(front, 1.3)); // 自动学习你“正对”时的比例
+    front = front / refFront;
+  }
+  const zTerm = (Ls.z - Rs.z) / scale;
+  const noseOff = (N.x - S.x) / scale;
+  const dir = N.v > 0.6 ? noseOff * 2 + zTerm * 0.5 : zTerm;
+  if (hipsOK) stTurn = hyst(-front, stTurn, [-0.8], 0.06);   // 正对度 < 0.74 进入转身，> 0.86 才回正面
+  else stTurn = hyst(Math.abs(zTerm), stTurn, [0.5], 0.12);
+  const rot = back ? 3 : stTurn === 1 ? (dir > 0 ? 1 : 2) : 0;
+
+  // --- 手的高度（可见度低就保持原来的判断）---
+  const lv = wr => (S.y - wr.y) / scale;
+  const lhVal = lv(Lw), rhVal = lv(Rw);
+  if (Lw.v > 0.5) stLh = hyst(lhVal, stLh, LEVEL_CUTS, 0.12);
+  if (Rw.v > 0.5) stRh = hyst(rhVal, stRh, LEVEL_CUTS, 0.12);
+
+  // --- 连续量：张开度、动作量 ---
+  const sp = Lw.v > 0.5 && Rw.v > 0.5 ? Math.hypot(Lw.x - Rw.x, Lw.y - Rw.y) / scale : null;
+  if (sp != null) spread = spread * 0.9 + clamp((sp - 0.3) / 2.2, 0, 1) * 0.1;
+  const t = performance.now();
+  if (prevWrists && t - prevT < 300) {
+    const dt = (t - prevT) / 1000;
+    const v = (Math.hypot(Lw.x - prevWrists[0].x, Lw.y - prevWrists[0].y) + Math.hypot(Rw.x - prevWrists[1].x, Rw.y - prevWrists[1].y)) / scale / dt;
+    motion = motion * 0.92 + clamp((v - 0.3) / 4, 0, 1) * 0.08;   // 减去一点抖动底噪
+  }
+  prevWrists = [Lw, Rw]; prevT = t;
+
+  dbg = { front, dir, order, lhVal, rhVal, hipsOK, Lw, Rw, S, scale, lwv: Lw.v, rwv: Rw.v };
+  return { rot, lh: stLh ?? 0, rh: stRh ?? 0, scale };
+}
+function poseFaceVisible(lm) { return [0, 2, 5, 9, 10].every(i => (lm[i].visibility ?? 0) > 0.9); }
+
+// ---------- 主循环 ----------
+let poseLm, poseModel = null, faceDet, drawer, fs, running = false, lastVideoTime = -1;
+async function start() {
+  $("startBtn").disabled = true;
+  try {
+    status("正在打开摄像头…");
+    const camId = $("camSel").value;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: camId ? { deviceId: { exact: camId }, width: 1280, height: 720 } : { width: 1280, height: 720 },
+      audio: false
+    });
+    video.srcObject = stream; await video.play();
+    await listDevices();
+    if (!camId) $("camSel").value = stream.getVideoTracks()[0].getSettings().deviceId || "";
+
+    status("正在加载识别模型…");
+    if (!fs) fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    const want = $("modelSel").value;
+    if (poseModel !== want) {
+      poseLm?.close();
+      poseLm = await PoseLandmarker.createFromOptions(fs, {
+        baseOptions: { modelAssetPath: `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${want}/float16/1/pose_landmarker_${want}.task`, delegate: "GPU" },
+        runningMode: "VIDEO", numPoses: 1,
+        minPoseDetectionConfidence: 0.6, minPosePresenceConfidence: 0.6, minTrackingConfidence: 0.6
+      });
+      poseModel = want;
+    }
+    if (!faceDet) faceDet = await FaceDetector.createFromOptions(fs, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite", delegate: "GPU" },
+      runningMode: "VIDEO", minDetectionConfidence: 0.55
+    });
+    drawer ??= new DrawingUtils(ctx);
+    if (!ac) { buildAudio(); if ($("outSel").value) $("outSel").onchange({ target: $("outSel") }); }
+    await ac.resume();
+    running = true; status("运行中");
+    $("startBtn").textContent = "■ 停止"; $("startBtn").disabled = false; $("startBtn").onclick = stop;
+    loop();
+  } catch (e) {
+    status("出错：" + e.message); $("startBtn").disabled = false;
+  }
+}
+function stop() {
+  running = false;
+  video.srcObject?.getTracks().forEach(t => t.stop());
+  if (ac) setMode("none");
+  [vRot, vLh, vRh, vFace, vPresent].forEach(v => v.reset());
+  gKey = null;
+  $("startBtn").textContent = "▶ 开始"; $("startBtn").onclick = start; status("已停止");
+}
+$("startBtn").onclick = start;
+$("camSel").onchange = () => { if (running) { stop(); start(); } };
+$("modelSel").onchange = () => { if (running) { stop(); start(); } };
+
+let frames = 0, fpsT = performance.now();
+function loop() {
+  if (!running) return;
+  const w = video.videoWidth, h = video.videoHeight;
+  if (canvas.width !== w) { canvas.width = w; canvas.height = h; }
+
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    ctx.save(); ctx.scale(-1, 1); ctx.drawImage(video, -w, 0, w, h); ctx.restore();
+    const ts = performance.now();
+    const pose = poseLm.detectForVideo(video, ts);
+    const faces = faceDet.detectForVideo(video, ts + 0.1).detections;
+    for (const f of faces) {
+      const b = f.boundingBox;
+      ctx.strokeStyle = "#e0a08c"; ctx.lineWidth = 3;
+      ctx.strokeRect(w - b.originX - b.width, b.originY, b.width, b.height);
+    }
+    const lm = pose.landmarks[0] ? smoothLandmarks(pose.landmarks[0]) : null;
+    if (lm) {
+      const mir = lm.map(q => ({ ...q, x: 1 - q.x }));
+      drawer.drawConnectors(mir, PoseLandmarker.POSE_CONNECTIONS, { color: "#7fb3a3", lineWidth: 3 });
+      drawer.drawLandmarks(mir, { color: "#fff", radius: 2 });
+    }
+    update(lm, faces.length > 0, w, h);
+    frames++;
+    if (ts - fpsT > 1000) { $("dbgFps").textContent = Math.round(frames * 1000 / (ts - fpsT)) + " fps"; frames = 0; fpsT = ts; }
+  }
+  requestAnimationFrame(loop);
+}
+
+function drawDebug(w) {
+  const { S, scale, Lw, Rw } = dbg;
+  ctx.save();
+  ctx.setLineDash([10, 8]); ctx.lineWidth = 2;
+  const yHigh = S.y - LEVEL_CUTS[1] * scale, yLow = S.y - LEVEL_CUTS[0] * scale;
+  ctx.strokeStyle = "rgba(255,220,120,.8)"; ctx.beginPath(); ctx.moveTo(0, yHigh); ctx.lineTo(w, yHigh); ctx.stroke();
+  ctx.strokeStyle = "rgba(120,180,255,.8)"; ctx.beginPath(); ctx.moveTo(0, yLow); ctx.lineTo(w, yLow); ctx.stroke();
+  ctx.setLineDash([]);
+  const col = ["#78b4ff", "#9be3c4", "#ffdc78"];
+  [[Lw, stLh, "左"], [Rw, stRh, "右"]].forEach(([p, st, name]) => {
+    if (p.v < 0.5) return;
+    const x = w - p.x;
+    ctx.fillStyle = col[st ?? 0]; ctx.beginPath(); ctx.arc(x, p.y, 16, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#000"; ctx.font = "bold 16px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(name, x, p.y);
+  });
+  ctx.restore();
+}
+
+let gKey = null;
+function update(lm, faceSeen, w, h) {
+  const now = performance.now();
+  const present = vPresent.push(!!lm, now, 1500, 0.7);
+  if (!lm) {
+    ["faceTxt", "rotTxt", "lhTxt", "rhTxt"].forEach(id => $(id).textContent = "-");
+    if (present === false) setMode("none");
+    return;
+  }
+  // 人脸：人脸检测为主；人站得很远（检测不到人脸框）时用骨架脸部点兜底
+  const smallPerson = (dbg.scale ?? 999) < h * 0.12;
+  const faceRaw = faceSeen || ($("poseFace").checked && smallPerson && stBack !== 1 && poseFaceVisible(lm));
+  const faceWin = +$("hold").value * 1000;
+  const face = vFace.push(faceRaw, now, faceWin, 0.65);
+
+  const g = readGesture(lm, w, h, !!face);
+  drawDebug(w);
+  const gWin = +$("gHold").value * 1000;
+  const rot = vRot.push(g.rot, now, gWin, 0.7);
+  const lh = vLh.push(g.lh, now, gWin, 0.7);
+  const rh = vRh.push(g.rh, now, gWin, 0.7);
+
+  if (rot != null && lh != null && rh != null) {
+    const key = `${rot}-${lh}-${rh}`;
+    if (key !== gKey) { gKey = key; applyGesture(rot, lh, rh); }
+    $("rotTxt").textContent = ROT_NAMES[rot];
+    $("lhTxt").textContent = LEVEL_NAMES[lh];
+    $("rhTxt").textContent = LEVEL_NAMES[rh];
+  }
+  $("faceTxt").textContent = face == null ? "判断中…" : face ? "看得到" : "看不到";
+  if (present && face != null) setMode(face ? "chaos" : "calm");
+
+  const f2 = x => (x >= 0 ? "+" : "") + x.toFixed(2);
+  $("dbgFace").textContent = `${faceRaw ? "本帧有" : "本帧无"} · 稳定度 ${(vFace.ratio * 100).toFixed(0)}%`;
+  $("dbgFront").textContent = dbg.hipsOK ? dbg.front.toFixed(2) + (g.rot === 1 || g.rot === 2 ? "（判为转身）" : "") : "（看不到胯部，改用深度估计）";
+  $("dbgDir").textContent = f2(dbg.dir);
+  $("dbgOrder").textContent = f2(dbg.order);
+  $("dbgLh").textContent = dbg.lwv > 0.5 ? f2(dbg.lhVal) : "（左手看不清，保持）";
+  $("dbgRh").textContent = dbg.rwv > 0.5 ? f2(dbg.rhVal) : "（右手看不清，保持）";
+  $("dbgHip").textContent = dbg.hipsOK ? "是" : "否 ⚠️ 建议往后站";
+  $("spreadBar").style.width = (spread * 100) + "%";
+  $("motionBar").style.width = (motion * 100) + "%";
+}
+
+listDevices();
+</script>
+</body>
+</html>
